@@ -1,5 +1,6 @@
 """
-Desktop Pet - Step 3: global input hooks + keystroke overlay (PyQt6 + pynput)
+Desktop Pet - Step 4: stuck-input fix, persistence, system tray, click-through
+(PyQt6 + pynput; Windows 10/11 first, macOS supported)
 
 Skins live in a "skins/" folder next to this script:
 
@@ -16,14 +17,15 @@ Optional config.json keys (all optional):
       "name": "My Skin",          // label shown in the Switch Skin menu
       "author": "Someone",
       "description": "Anything",
-      "base_width": 200           // sprite width in px at 100% scale
-    }                             // (height follows the image's aspect ratio)
+      "base_width": 200           // sprite width in logical px at 100% scale
+    }                             // (height follows the image's aspect ratio;
+                                  //  supply 2x-sized art for crisp HiDPI)
 
-Input handling:
-  * pynput runs its keyboard and mouse listeners in background daemon threads.
-  * Those threads only emit Qt signals (queued) - all UI work stays on the
-    main thread.
-  * Key -> hand mapping is defined by the tables below; edit them freely.
+Settings are stored in "settings.json" next to this script:
+    skin, x, y, scale, overlay   (click-through lock is deliberately NOT saved)
+
+Platform policy: everything OS-specific lives in the "Platform helpers"
+section and is guarded by sys.platform checks. Core logic is portable.
 
 Install:  pip install PyQt6 pynput
 Run:      python desktop_pet.py
@@ -32,8 +34,10 @@ Run:      python desktop_pet.py
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
+import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,39 +54,43 @@ from PyQt6.QtCore import (
     pyqtSlot,
 )
 from PyQt6.QtGui import (
-    QAction,
-    QActionGroup,
     QColor,
     QFont,
     QFontMetrics,
+    QIcon,
     QImage,
     QPainter,
     QPen,
     QPixmap,
 )
-from PyQt6.QtWidgets import QApplication, QFileDialog, QMenu, QMessageBox, QWidget
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QMenu,
+    QMessageBox,
+    QSystemTrayIcon,
+    QWidget,
+)
 
-# pynput can fail at import time (e.g. no X display on Linux), so degrade
-# gracefully instead of crashing: the pet still runs, just without input.
-try:
-    from pynput import keyboard, mouse
-
-    PYNPUT_ERROR: Exception | None = None
-except Exception as exc:  # noqa: BLE001
-    keyboard = mouse = None
-    PYNPUT_ERROR = exc
+# pynput is imported lazily by load_pynput() AFTER QApplication exists, so Qt
+# configures process DPI awareness first and nothing else can pre-empt it.
+keyboard = None
+mouse = None
 
 # --------------------------------------------------------------------------- #
 # Constants
 # --------------------------------------------------------------------------- #
 APP_DIR = Path(__file__).resolve().parent
 SKINS_DIR = APP_DIR / "skins"
+SETTINGS_PATH = APP_DIR / "settings.json"
 DEFAULT_SKIN = "default"
 
 STATES = ("idle", "left_hand", "right_hand", "both_hands")
 SCALE_OPTIONS = (0.5, 1.0, 1.5)
+MIN_SCALE, MAX_SCALE = 0.1, 5.0
 
-PLACEHOLDER_SIZE = 200
+PLACEHOLDER_PX = 400          # generated at 2x so it stays crisp on HiDPI
+PLACEHOLDER_BASE_WIDTH = 200  # logical width at 100% scale
 PLACEHOLDER_TEXT = {
     "idle": "IDLE",
     "left_hand": "LEFT",
@@ -111,6 +119,10 @@ LEFT_SPECIAL_KEYS = {
     "shift", "shift_l", "ctrl", "ctrl_l", "alt", "alt_l", "cmd", "cmd_l",
     "tab", "caps_lock", "esc", "f1", "f2", "f3", "f4", "f5", "f6",
 }
+MODIFIER_KEYS = {
+    "shift", "shift_l", "shift_r", "ctrl", "ctrl_l", "ctrl_r",
+    "alt", "alt_l", "alt_r", "alt_gr", "cmd", "cmd_l", "cmd_r",
+}
 
 _META_LABEL = {"win32": "Win", "darwin": "Cmd"}.get(sys.platform, "Super")
 SPECIAL_LABELS = {
@@ -128,11 +140,143 @@ SPECIAL_LABELS = {
 TAP_ONLY_IDS = {"key:caps_lock"}
 TAP_RELEASE_MS = 150
 
+# ---- Stuck-input failsafes ---------------------------------------------------
+WATCHDOG_INTERVAL_MS = 100
+MOUSE_VERIFY_GRACE_S = 0.15       # don't second-guess a press this fresh
+MOUSE_FALLBACK_TIMEOUT_S = 15.0   # max hold when the OS can't be queried
+KEY_STALE_S = 5.0                 # non-modifier key with no auto-repeat for this long
+NATIVE_VERIFIABLE_BUTTONS = {"left", "right", "middle"}
+
+
+# --------------------------------------------------------------------------- #
+# Platform helpers (all OS-specific code is isolated here)
+# --------------------------------------------------------------------------- #
+def hide_dock_icon_on_macos() -> None:
+    """macOS only: run as an accessory app (no Dock icon). Optional pyobjc."""
+    if sys.platform != "darwin":
+        return
+    try:
+        from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
+
+        NSApplication.sharedApplication().setActivationPolicy_(
+            NSApplicationActivationPolicyAccessory
+        )
+    except ImportError:
+        pass
+
+
+def macos_accessibility_trusted() -> bool:
+    """macOS only: has this process been granted Accessibility access?
+
+    Always True elsewhere. If the check itself is unavailable, assume True.
+    """
+    if sys.platform != "darwin":
+        return True
+    try:
+        from ApplicationServices import AXIsProcessTrusted
+
+        return bool(AXIsProcessTrusted())
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _win32_mouse_buttons_down() -> set[str]:
+    import ctypes
+
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+
+    def is_down(vk: int) -> bool:
+        return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+
+    left, right = is_down(0x01), is_down(0x02)      # VK_LBUTTON / VK_RBUTTON
+    if user32.GetSystemMetrics(23):                  # SM_SWAPBUTTON: physical != logical
+        left, right = right, left
+    down: set[str] = set()
+    if left:
+        down.add("left")
+    if right:
+        down.add("right")
+    if is_down(0x04):                                # VK_MBUTTON
+        down.add("middle")
+    return down
+
+
+def _darwin_mouse_buttons_down() -> set[str]:
+    import Quartz  # installed alongside pynput on macOS
+
+    state = Quartz.kCGEventSourceStateCombinedSessionState
+    buttons = {
+        Quartz.kCGMouseButtonLeft: "left",
+        Quartz.kCGMouseButtonRight: "right",
+        Quartz.kCGMouseButtonCenter: "middle",
+    }
+    return {
+        name for code, name in buttons.items()
+        if Quartz.CGEventSourceButtonState(state, code)
+    }
+
+
+def native_mouse_buttons_down() -> set[str] | None:
+    """Ask the OS which mouse buttons are physically down right now.
+
+    Returns None where no native query exists (e.g. Linux) or it fails; the
+    caller then falls back to a timeout instead.
+    """
+    try:
+        if sys.platform == "win32":
+            return _win32_mouse_buttons_down()
+        if sys.platform == "darwin":
+            return _darwin_mouse_buttons_down()
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Settings persistence
+# --------------------------------------------------------------------------- #
+def load_settings() -> dict:
+    try:
+        data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(data: dict) -> None:
+    """Atomic write so a crash mid-save can't corrupt settings.json."""
+    tmp = SETTINGS_PATH.with_name(SETTINGS_PATH.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp, SETTINGS_PATH)
+    except OSError as exc:
+        print(f"[settings] Could not save {SETTINGS_PATH}: {exc}", file=sys.stderr)
+
+
+def _number(value, lo: float, hi: float) -> float | None:
+    """Return value as float if it's a real number within [lo, hi], else None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and lo <= value <= hi:
+        return float(value)
+    return None
+
+
+def is_on_screen(rect: QRect, min_fraction: float = 0.5) -> bool:
+    """True if at least min_fraction of rect is visible on any connected screen."""
+    area = rect.width() * rect.height()
+    if area <= 0:
+        return False
+    visible = 0
+    for screen in QApplication.screens():
+        inter = rect.intersected(screen.geometry())
+        if not inter.isEmpty():
+            visible += inter.width() * inter.height()
+    return visible >= area * min_fraction
+
 
 # --------------------------------------------------------------------------- #
 # Placeholder generation
 # --------------------------------------------------------------------------- #
-def make_placeholder(state: str, size: int = PLACEHOLDER_SIZE) -> QImage:
+def make_placeholder(state: str, size: int = PLACEHOLDER_PX) -> QImage:
     """Draw a simple labelled circle for the given state."""
     image = QImage(size, size, QImage.Format.Format_ARGB32)
     image.fill(Qt.GlobalColor.transparent)
@@ -140,16 +284,18 @@ def make_placeholder(state: str, size: int = PLACEHOLDER_SIZE) -> QImage:
     fill, border = PLACEHOLDER_COLORS[state]
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.scale(size / 200, size / 200)  # draw in a 200x200 design space
+
     painter.setPen(QPen(QColor(border), 6))
     painter.setBrush(QColor(fill))
-    painter.drawEllipse(8, 8, size - 16, size - 16)
+    painter.drawEllipse(8, 8, 184, 184)
 
     font = QFont()
     font.setBold(True)
-    font.setPixelSize(size // 5)
+    font.setPixelSize(40)
     painter.setFont(font)
     painter.setPen(QColor("#1f2937"))
-    painter.drawText(QRect(0, 0, size, size), Qt.AlignmentFlag.AlignCenter,
+    painter.drawText(QRect(0, 0, 200, 200), Qt.AlignmentFlag.AlignCenter,
                      PLACEHOLDER_TEXT[state])
     painter.end()
     return image
@@ -180,7 +326,7 @@ def ensure_default_skin() -> None:
             "name": "Default",
             "author": "Built-in",
             "description": "Auto-generated placeholder skin.",
-            "base_width": PLACEHOLDER_SIZE,
+            "base_width": PLACEHOLDER_BASE_WIDTH,
         }
         try:
             config_path.write_text(json.dumps(default_config, indent=2), encoding="utf-8")
@@ -244,6 +390,7 @@ def load_skin(folder: Path) -> Skin:
     config = read_config(folder)
 
     idle = _load_pixmap(folder / "idle.png")
+    idle_is_placeholder = idle is None
     if idle is None:
         idle = QPixmap.fromImage(make_placeholder("idle"))
 
@@ -259,6 +406,8 @@ def load_skin(folder: Path) -> Skin:
         and 16 <= width <= 4000
     ):
         base_w = round(width)
+    elif idle_is_placeholder:
+        base_w = PLACEHOLDER_BASE_WIDTH
     else:
         base_w = native.width()
     base_h = max(1, round(base_w * native.height() / native.width()))
@@ -283,8 +432,75 @@ def unique_path(path: Path) -> Path:
 
 
 # --------------------------------------------------------------------------- #
+# Held-input tracking (pure logic, no Qt)
+# --------------------------------------------------------------------------- #
+def input_kind(input_id: str) -> str:
+    """'mouse', 'modifier' (Shift/Ctrl/Alt/Cmd) or 'key'."""
+    if input_id.startswith("mouse:"):
+        return "mouse"
+    if input_id.startswith("key:") and input_id[4:] in MODIFIER_KEYS:
+        return "modifier"
+    return "key"
+
+
+@dataclass
+class _Held:
+    hand: str
+    kind: str
+    pressed_at: float
+    last_seen: float   # refreshed by auto-repeat presses
+
+
+class HeldInputs:
+    """Which inputs are currently down. Press adds, release removes. Strictly."""
+
+    def __init__(self) -> None:
+        self._held: dict[str, _Held] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self._held)
+
+    def press(self, input_id: str, hand: str, now: float) -> None:
+        entry = self._held.get(input_id)
+        if entry is not None:
+            entry.last_seen = now  # auto-repeat
+        else:
+            self._held[input_id] = _Held(hand, input_kind(input_id), now, now)
+
+    def release(self, input_id: str) -> bool:
+        return self._held.pop(input_id, None) is not None
+
+    def get(self, input_id: str) -> _Held | None:
+        return self._held.get(input_id)
+
+    def ids(self, kind: str) -> list[str]:
+        return [i for i, e in self._held.items() if e.kind == kind]
+
+    def hands(self) -> tuple[bool, bool]:
+        left = any(e.hand == "left" for e in self._held.values())
+        right = any(e.hand == "right" for e in self._held.values())
+        return left, right
+
+
+# --------------------------------------------------------------------------- #
 # Global input monitoring (pynput -> Qt signals)
 # --------------------------------------------------------------------------- #
+def load_pynput() -> Exception | None:
+    """Import pynput (after QApplication exists). Returns the error, if any.
+
+    pynput can fail at import time (e.g. no X display on Linux), so we degrade
+    gracefully: the pet still runs, just without input.
+    """
+    global keyboard, mouse
+    try:
+        from pynput import keyboard as _keyboard
+        from pynput import mouse as _mouse
+    except Exception as exc:  # noqa: BLE001
+        return exc
+    keyboard, mouse = _keyboard, _mouse
+    return None
+
+
 def classify_key(key) -> tuple[str, str, str] | None:
     """Return (input_id, label, hand) for a pynput key, or None to ignore it.
 
@@ -418,7 +634,8 @@ class KeystrokeBadge(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
+        if sys.platform == "darwin":
+            self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
 
         self._text = ""
         self._opacity = 1.0
@@ -512,20 +729,92 @@ class KeystrokeBadge(QWidget):
 
 
 # --------------------------------------------------------------------------- #
+# Shared context menu (right-click on the pet AND the system tray)
+# --------------------------------------------------------------------------- #
+class PetMenu(QMenu):
+    """One menu instance used by both the pet's context menu and the tray icon.
+
+    Static items are built once; dynamic parts (skin list, check marks) are
+    refreshed every time the menu is about to show.
+    """
+
+    def __init__(self, pet: "PetWindow") -> None:
+        super().__init__(pet)
+        self._pet = pet
+
+        self._skin_menu = self.addMenu("Switch Skin")
+        self.addAction("Import Skin Folder...", pet.import_skin)
+
+        self._scale_menu = self.addMenu("Scale")
+        self._scale_actions = {}
+        for option in SCALE_OPTIONS:
+            action = self._scale_menu.addAction(f"{int(option * 100)}%")
+            action.setCheckable(True)
+            action.triggered.connect(lambda _checked, s=option: pet.set_scale(s))
+            self._scale_actions[option] = action
+
+        self._overlay_action = self.addAction("Show Keystroke Overlay")
+        self._overlay_action.setCheckable(True)
+        self._overlay_action.triggered.connect(pet.set_overlay_enabled)
+
+        self._lock_action = self.addAction("Lock Position (Click-Through)")
+        self._lock_action.setCheckable(True)
+        self._lock_action.triggered.connect(pet.set_click_through)
+
+        self.addSeparator()
+        self.addAction("Quit", QApplication.instance().quit)
+
+        self.aboutToShow.connect(self.refresh)
+        # Our own popups can swallow mouse-release events, so re-sync afterwards.
+        self.aboutToHide.connect(pet.reset_mouse_state)
+        self.refresh()
+
+    def refresh(self) -> None:
+        pet = self._pet
+
+        self._skin_menu.clear()
+        folders = list_skins()
+        if not folders:
+            self._skin_menu.addAction("(no skins found)").setEnabled(False)
+        for folder in folders:
+            label = skin_display_name(folder).replace("&", "&&")  # avoid mnemonics
+            action = self._skin_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(folder.name == pet.skin_folder)
+            action.triggered.connect(
+                lambda _checked, f=folder: pet.apply_skin_folder(f)
+            )
+
+        for option, action in self._scale_actions.items():
+            action.setChecked(abs(option - pet.current_scale) < 1e-9)
+        self._overlay_action.setChecked(pet.overlay_enabled)
+        self._lock_action.setChecked(pet.click_through)
+
+
+# --------------------------------------------------------------------------- #
 # Pet window
 # --------------------------------------------------------------------------- #
 class PetWindow(QWidget):
-    def __init__(self, skin: Skin) -> None:
+    def __init__(self, skin: Skin, settings: dict | None = None) -> None:
         super().__init__()
+        settings = settings or {}
+        self._extra_settings = dict(settings)  # keep unknown keys when saving
+
         self._skin = skin
         self._state = "idle"
         self._scale = 1.0
         self._drag_offset = None  # QPoint while dragging, else None
-
-        self._left_held: set[str] = set()
-        self._right_held: set[str] = set()
+        self._click_through = False
         self._overlay_enabled = True
         self._badge_id: str | None = None  # input currently shown on the badge
+        self._held = HeldInputs()
+        self._tray: QSystemTrayIcon | None = None
+
+        scale = _number(settings.get("scale"), MIN_SCALE, MAX_SCALE)
+        if scale is not None:
+            self._scale = scale
+        if isinstance(settings.get("overlay"), bool):
+            self._overlay_enabled = settings["overlay"]
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -533,13 +822,49 @@ class PetWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
+        # Re-showing (e.g. after toggling click-through) must not steal focus.
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        if sys.platform == "darwin":
+            self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
 
         self._badge = KeystrokeBadge()  # created before any move/resize events
 
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(400)
+        self._save_timer.timeout.connect(self.save_settings)
+
+        self._watchdog = QTimer(self)
+        self._watchdog.setInterval(WATCHDOG_INTERVAL_MS)
+        self._watchdog.timeout.connect(self._watchdog_tick)
+
         self._apply_size()
-        self._move_to_default_position()
+        self._restore_position(settings)
         self._badge.follow(self.geometry())
+
+        self._menu = PetMenu(self)
+        self._setup_tray()
+
+        QApplication.instance().applicationStateChanged.connect(
+            lambda _state: self.reset_mouse_state()
+        )
+
+    # -------------------------------------------------------------- properties
+    @property
+    def skin_folder(self) -> str:
+        return self._skin.folder
+
+    @property
+    def current_scale(self) -> float:
+        return self._scale
+
+    @property
+    def overlay_enabled(self) -> bool:
+        return self._overlay_enabled
+
+    @property
+    def click_through(self) -> bool:
+        return self._click_through
 
     # ------------------------------------------------------------------ layout
     def _scaled_size(self) -> QSize:
@@ -567,6 +892,17 @@ class PetWindow(QWidget):
             screen.bottom() - self.height() - 40,
         )
 
+    def _restore_position(self, settings: dict) -> None:
+        """Use the saved position only if it is still on a connected screen."""
+        x = _number(settings.get("x"), -100_000, 100_000)
+        y = _number(settings.get("y"), -100_000, 100_000)
+        if x is not None and y is not None:
+            rect = QRect(round(x), round(y), self.width(), self.height())
+            if is_on_screen(rect):
+                self.move(rect.topLeft())
+                return
+        self._move_to_default_position()
+
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
         self._badge.follow(self.geometry())
@@ -579,10 +915,53 @@ class PetWindow(QWidget):
         self._badge.close()
         super().closeEvent(event)
 
+    # ----------------------------------------------------------------- tray
+    def _tray_icon(self) -> QIcon:
+        pixmap = self._skin.pixmap("idle").scaled(
+            64, 64,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        return QIcon(pixmap)
+
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self._tray = QSystemTrayIcon(self._tray_icon(), self)
+        self._tray.setToolTip("Desktop Pet")
+        self._tray.setContextMenu(self._menu)
+        self._tray.show()
+
+    # ------------------------------------------------------------- persistence
+    def schedule_save(self) -> None:
+        self._save_timer.start()
+
+    def save_settings(self) -> None:
+        pos = self.geometry().topLeft()
+        data = dict(self._extra_settings)
+        data.update(
+            skin=self._skin.folder,
+            x=pos.x(),
+            y=pos.y(),
+            scale=self._scale,
+            overlay=self._overlay_enabled,
+        )
+        save_settings(data)
+
+    def shutdown(self) -> None:
+        """Called once from QApplication.aboutToQuit."""
+        self._save_timer.stop()
+        self._watchdog.stop()
+        self.save_settings()
+        if self._tray is not None:
+            self._tray.hide()  # avoids a ghost icon lingering on Windows
+        self._badge.close()
+
     # ------------------------------------------------------------- public API
     def set_scale(self, scale: float) -> None:
         self._scale = scale
         self._resize_keep_center()
+        self.schedule_save()
 
     def set_state(self, state: str) -> None:
         if state in STATES and state != self._state:
@@ -592,6 +971,9 @@ class PetWindow(QWidget):
     def set_skin(self, skin: Skin) -> None:
         self._skin = skin
         self._resize_keep_center()
+        if self._tray is not None:
+            self._tray.setIcon(self._tray_icon())
+        self.schedule_save()
 
     def apply_skin_folder(self, folder: Path) -> None:
         if not folder.is_dir():
@@ -603,13 +985,44 @@ class PetWindow(QWidget):
         self._overlay_enabled = bool(enabled)
         if not self._overlay_enabled:
             self._badge.hide_now()
+        self.schedule_save()
+
+    def set_click_through(self, enabled: bool) -> None:
+        """Lock the pet so mouse clicks pass straight through to windows below.
+
+        Uses Qt's WindowTransparentForInput (WS_EX_TRANSPARENT on Windows, the
+        native equivalent elsewhere) plus WA_TransparentForMouseEvents. Unlock
+        via the tray menu.
+        """
+        enabled = bool(enabled)
+        if enabled == self._click_through:
+            return
+        if enabled and self._tray is None:
+            QMessageBox.information(
+                self, "Lock Position",
+                "No system tray is available on this system, so there would be "
+                "no way to unlock the pet again. Locking has been disabled.",
+            )
+            return
+
+        self._click_through = enabled
+        self._drag_offset = None
+        self.unsetCursor()
+
+        pos = self.pos()
+        # Changing window flags recreates the native window and hides it.
+        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, enabled)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, enabled)
+        self.move(pos)
+        self.show()
 
     # ------------------------------------------------------------ input events
     @pyqtSlot(str, str, str)
     def on_input_pressed(self, input_id: str, label: str, hand: str) -> None:
-        held = self._left_held if hand == "left" else self._right_held
-        held.add(input_id)
+        self._held.press(input_id, hand, time.monotonic())
         self._refresh_state()
+        if not self._watchdog.isActive():
+            self._watchdog.start()
 
         self._badge_id = input_id
         if self._overlay_enabled:
@@ -625,14 +1038,48 @@ class PetWindow(QWidget):
         self._release(input_id)
 
     def _release(self, input_id: str) -> None:
-        self._left_held.discard(input_id)
-        self._right_held.discard(input_id)
+        self._held.release(input_id)
         self._refresh_state()
         if input_id == self._badge_id and self._overlay_enabled:
             self._badge.schedule_hide()
 
+    def reset_mouse_state(self) -> None:
+        """Drop every held mouse button (used when a release may have been lost)."""
+        for input_id in self._held.ids("mouse"):
+            self._release(input_id)
+
+    def _watchdog_tick(self) -> None:
+        """Failsafe for lost release events; runs only while something is held."""
+        now = time.monotonic()
+
+        mouse_ids = self._held.ids("mouse")
+        if mouse_ids:
+            down = native_mouse_buttons_down()  # None where the OS can't tell us
+            for input_id in mouse_ids:
+                entry = self._held.get(input_id)
+                if entry is None:
+                    continue
+                button = input_id.split(":", 1)[1]
+                age = now - entry.pressed_at
+                if down is not None and button in NATIVE_VERIFIABLE_BUTTONS:
+                    lost = age > MOUSE_VERIFY_GRACE_S and button not in down
+                else:
+                    lost = age > MOUSE_FALLBACK_TIMEOUT_S
+                if lost:
+                    self._release(input_id)
+
+        # Non-modifier keys auto-repeat while held; silence means they're up.
+        # Modifiers never repeat, so they are exempt.
+        for input_id in self._held.ids("key"):
+            entry = self._held.get(input_id)
+            if entry is not None and now - entry.last_seen > KEY_STALE_S:
+                self._release(input_id)
+
+        if not self._held:
+            self._watchdog.stop()
+
     def _refresh_state(self) -> None:
-        left, right = bool(self._left_held), bool(self._right_held)
+        left, right = self._held.hands()
         if left and right:
             self.set_state("both_hands")
         elif left:
@@ -652,6 +1099,12 @@ class PetWindow(QWidget):
 
     # -------------------------------------------------------------- skin import
     def import_skin(self) -> None:
+        try:
+            self._import_skin()
+        finally:
+            self.reset_mouse_state()  # a modal dialog can swallow releases
+
+    def _import_skin(self) -> None:
         selected = QFileDialog.getExistingDirectory(
             self, "Select Skin Folder", str(Path.home())
         )
@@ -741,101 +1194,78 @@ class PetWindow(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            was_dragging = self._drag_offset is not None
             self._drag_offset = None
             self.unsetCursor()
+            if was_dragging:
+                self.schedule_save()
             event.accept()
 
     def contextMenuEvent(self, event) -> None:
-        menu = QMenu(self)
-
-        # --- Switch Skin (rescanned every time the menu opens) -----------------
-        skin_menu = menu.addMenu("Switch Skin")
-        skin_group = QActionGroup(skin_menu)
-        skin_group.setExclusive(True)
-        folders = list_skins()
-        if not folders:
-            empty = skin_menu.addAction("(no skins found)")
-            empty.setEnabled(False)
-        for folder in folders:
-            label = skin_display_name(folder).replace("&", "&&")  # avoid mnemonics
-            action = QAction(label, skin_menu)
-            action.setCheckable(True)
-            action.setChecked(folder.name == self._skin.folder)
-            action.triggered.connect(
-                lambda _checked, f=folder: self.apply_skin_folder(f)
-            )
-            skin_group.addAction(action)
-            skin_menu.addAction(action)
-
-        menu.addAction("Import Skin Folder...", self.import_skin)
-
-        # --- Scale ---------------------------------------------------------------
-        scale_menu = menu.addMenu("Scale")
-        scale_group = QActionGroup(scale_menu)
-        scale_group.setExclusive(True)
-        for option in SCALE_OPTIONS:
-            action = QAction(f"{int(option * 100)}%", scale_menu)
-            action.setCheckable(True)
-            action.setChecked(abs(option - self._scale) < 1e-9)
-            action.triggered.connect(lambda _checked, s=option: self.set_scale(s))
-            scale_group.addAction(action)
-            scale_menu.addAction(action)
-
-        # --- Keystroke overlay toggle ------------------------------------------
-        overlay_action = QAction("Show Keystroke Overlay", menu)
-        overlay_action.setCheckable(True)
-        overlay_action.setChecked(self._overlay_enabled)
-        overlay_action.triggered.connect(self.set_overlay_enabled)
-        menu.addAction(overlay_action)
-
-        menu.addSeparator()
-        menu.addAction("Quit", QApplication.instance().quit)
-
-        menu.exec(event.globalPos())
-        menu.deleteLater()
+        if not self._click_through:
+            self._menu.exec(event.globalPos())
 
 
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
-def main() -> int:
-    # Optional: hide the Dock icon on macOS (pip install pyobjc-framework-Cocoa)
+def input_unavailable_message(error: Exception | None) -> str:
+    text = (
+        "Could not start the global keyboard/mouse listeners, so the pet "
+        "won't react to input.\n\nInstall pynput with:  pip install pynput"
+    )
     if sys.platform == "darwin":
-        try:
-            from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
+        text += (
+            "\n\nOn macOS, grant Accessibility / Input Monitoring permission to "
+            "your terminal or Python in System Settings > Privacy & Security."
+        )
+    if error is not None:
+        text += f"\n\nDetails: {error}"
+    return text
 
-            NSApplication.sharedApplication().setActivationPolicy_(
-                NSApplicationActivationPolicyAccessory
-            )
-        except ImportError:
-            pass
+
+def main() -> int:
+    hide_dock_icon_on_macos()
+
+    # Windows/Linux HiDPI: honour fractional scale factors (125%, 150%, ...)
+    # exactly instead of rounding. Must be set before QApplication exists.
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
 
     app = QApplication(sys.argv)
+    app.setApplicationName("Desktop Pet")
     app.setQuitOnLastWindowClosed(True)
 
     # QApplication must exist before drawing placeholder text/fonts.
     ensure_default_skin()
-    skin = load_skin(SKINS_DIR / DEFAULT_SKIN)
+    settings = load_settings()
 
-    pet = PetWindow(skin)
+    skin_name = settings.get("skin")
+    if not isinstance(skin_name, str) or Path(skin_name).name != skin_name:
+        skin_name = DEFAULT_SKIN
+    skin_dir = SKINS_DIR / skin_name
+    if not skin_dir.is_dir():  # saved skin was deleted/renamed
+        skin_dir = SKINS_DIR / DEFAULT_SKIN
+    skin = load_skin(skin_dir)
+
+    pet = PetWindow(skin, settings)
 
     monitor = InputMonitor()
     monitor.input_pressed.connect(pet.on_input_pressed, Qt.ConnectionType.QueuedConnection)
     monitor.input_released.connect(pet.on_input_released, Qt.ConnectionType.QueuedConnection)
     app.aboutToQuit.connect(monitor.stop)
+    app.aboutToQuit.connect(pet.shutdown)
 
     pet.show()
 
-    if not monitor.start():
-        detail = f"\n\nDetails: {PYNPUT_ERROR}" if PYNPUT_ERROR else ""
-        QMessageBox.warning(
-            None,
-            "Global input unavailable",
-            "Could not start the global keyboard/mouse listeners, so the pet "
-            "won't react to input.\n\nInstall pynput with:  pip install pynput"
-            "\nOn macOS, also grant Accessibility / Input Monitoring permission "
-            "to your terminal or Python." + detail,
-        )
+    error = load_pynput()
+    if error is not None or not monitor.start():
+        QMessageBox.warning(None, "Global input unavailable",
+                            input_unavailable_message(error))
+    elif not macos_accessibility_trusted():
+        QMessageBox.warning(None, "Accessibility permission needed",
+                            input_unavailable_message(None))
 
     return app.exec()
 
